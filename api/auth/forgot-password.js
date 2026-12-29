@@ -152,8 +152,9 @@ module.exports = async (req, res) => {
       });
     }
 
-    const emailHtml = crearEmailHTML(usuario.nombre, usuario.chapa, resetLink);
-    const emailText = crearEmailText(usuario.nombre, usuario.chapa, resetLink);
+    const nombre = usuario.nombre?.trim();
+    const emailHtml = crearEmailHTML(nombre, usuario.chapa, resetLink);
+    const emailText = crearEmailText(nombre, usuario.chapa, resetLink);
 
     let emailData;
     try {
@@ -228,7 +229,7 @@ function crearEmailHTML(nombre, chapa, resetLink) {
           <tr>
             <td style="padding: 40px;">
               <p style="color: #333333; font-size: 16px; line-height: 1.6; margin: 0 0 20px 0;">
-                Hola <strong>${nombre}</strong> (Chapa: <strong>${chapa}</strong>),
+                ${nombre ? `Hola <strong>${nombre}</strong> (Chapa: <strong>${chapa}</strong>),` : `Chapa: <strong>${chapa}</strong>`}
               </p>
 
               <p style="color: #333333; font-size: 16px; line-height: 1.6; margin: 0 0 20px 0;">
@@ -287,7 +288,7 @@ function crearEmailHTML(nombre, chapa, resetLink) {
 
 function crearEmailText(nombre, chapa, resetLink) {
   return [
-    `Hola ${nombre} (Chapa: ${chapa}),`,
+    nombre ? `Hola ${nombre} (Chapa: ${chapa}),` : `Chapa: ${chapa}`,
     '',
     'Recibimos una solicitud para restablecer la contrasena de tu cuenta en el Portal Estiba VLC.',
     'Si no la solicitaste, puedes ignorar este correo.',
