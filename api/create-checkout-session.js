@@ -145,16 +145,19 @@ module.exports = async function handler(req, res) {
     if(action==='monitor_promotions'){
       const check=await supabase.rpc('portal_private_rpc',{p_action:'monitor_users',p_token_hash:sessionHash,p_data:{}});
       if(check.error||!Array.isArray(check.data))return res.status(403).json({error:'Acceso restringido.'});
-      return res.json(await promo.report(stripe,req.body.cursor));
+      return res.json(await promo.monitor(stripe,req.body.cursor));
     }
     const {data:me,error}=await supabase.rpc('portal_private_rpc',{p_action:'session',p_token_hash:sessionHash,p_data:{}});
     const chapa=normalizeChapa(me?.chapa);
     if(error||!chapa) return res.status(401).json({error:'Vuelve a iniciar sesión.'});
-    if(['admin','save','report'].includes(action)){
+    if(['admin','save','report','campaigns','saveCampaign'].includes(action)){
       const admin=await supabase.from('admin_users').select('chapa').eq('chapa',chapa).limit(1).maybeSingle();
       if(!admin.data||admin.error)return res.status(403).json({error:'Acceso restringido.'});
       if(action==='report')return res.json(await promo.report(stripe,req.body.cursor));
-      return res.json(action==='save'?await promo.save(stripe,req.body.config):await promo.config(stripe));
+      if(action==='campaigns')return res.json(await promo.list(stripe));
+      if(action==='saveCampaign')return res.json(await promo.save(stripe,req.body.config));
+      if(action==='save')return res.status(409).json({error:'Actualiza el portal para editar campañas.'});
+      return res.json(await promo.config(stripe));
     }
     const quoting=action==='quote';
     if(!quoting&&!ALLOWED_PRICE_IDS.has(priceId))return res.status(400).json({error:'Plan inválido'});
@@ -229,7 +232,7 @@ module.exports = async function handler(req, res) {
     const amount=quote[plan];
     if(req.body.amount!==amount)return res.status(409).json({error:'El precio ha cambiado. Actualiza la página antes de pagar.'});
     const coupon=amount<promo.plans[plan].amount?config[plan+'Coupon']:null;
-    const metadata={chapa,plan,...(coupon?{campaign:promo.campaign,coupon}:{})};
+    const metadata={chapa,plan,...(coupon?{campaign:config.id,coupon}:{})};
     if (!customerId) {
       const customer = await createCustomer(chapa, usuario);
       customerId = customer.id;
@@ -283,6 +286,7 @@ module.exports = async function handler(req, res) {
       url: session.url
     });
   } catch (error) {
+    if(error.promotionError)return res.status(400).json({error:error.message});
     console.error('Checkout unavailable', error.type, error.code);
     return res.status(500).json({
       error: 'No se ha podido iniciar el pago. Intentalo de nuevo o contacta con soporte.'

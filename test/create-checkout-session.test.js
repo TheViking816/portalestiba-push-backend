@@ -224,3 +224,32 @@ test('informe solo con altas pagadas de la campaña',async()=>{
  const result=await require('../lib/promotions').report({checkout:{sessions:{list:async()=>({data:[row,{...row,metadata:{}},{...row,payment_status:'unpaid'}]})}}})
  assert.equal(result.rows.length,1)
 })
+
+test('checkout assigns both session and subscription to the selected campaign',async t=>{
+ const id='pev_0000000000000001'
+ const original=fakeStripe.products.retrieve
+ const create=fakeStripe.checkout.sessions.create
+ t.after(()=>{fakeStripe.products.retrieve=original;fakeStripe.checkout.sessions.create=create})
+ premiumResult={data:null,error:null}
+ subscriptionResultsByCustomer=null
+ subscriptionResult={data:[]}
+ metadataCustomers=[]
+ emailCustomers=[]
+ openSessionResult={data:[]}
+ const config={...require('../lib/promotions').initial,start:'2026-01-01',end:'2099-12-31',name:'Otra',annualCoupon:'new-coupon'}
+ fakeStripe.products.retrieve=async()=>({metadata:{bienvenida2027:'{"enabled":false}',[id]:JSON.stringify(config)}})
+ let sent
+ fakeStripe.checkout.sessions.create=async params=>{
+  sent=params
+  return {id:'cs_test',amount_total:3499,currency:'eur',url:'https://checkout.stripe.test/session'}
+ }
+ const req=createRequest()
+ req.body.amount=3499
+ req.body.campaign='bienvenida2027'
+ const res=createResponse()
+ await checkoutHandler(req,res)
+ assert.equal(res.statusCode,200)
+ assert.equal(sent.metadata.campaign,id)
+ assert.equal(sent.subscription_data.metadata.campaign,id)
+ assert.equal(sent.discounts[0].coupon,'new-coupon')
+})
