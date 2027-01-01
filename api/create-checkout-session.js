@@ -1,3 +1,4 @@
+const promo = require('../lib/promotions');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const { createClient } = require('@supabase/supabase-js');
 
@@ -71,6 +72,7 @@ async function findExistingCustomers(chapa, email) {
   const customersById = new Map();
 
   for (const result of results) {
+    if(result.has_more) throw Error('Incomplete customer list');
     for (const customer of result.data) {
       if (!customer.deleted) customersById.set(customer.id, customer);
     }
@@ -79,7 +81,7 @@ async function findExistingCustomers(chapa, email) {
   return [...customersById.values()];
 }
 
-async function findBlockingCustomer(customerIds) {
+async function findBlockingCustomer(customerIds, history) {
   for (const customerId of customerIds) {
     const subscriptions = await stripe.subscriptions.list({
       customer: customerId,
@@ -87,6 +89,8 @@ async function findBlockingCustomer(customerIds) {
       limit: 100
     });
 
+    if (subscriptions.has_more) throw Error('Incomplete payment history');
+    if (subscriptions.data.some(x=>x.status!=='incomplete_expired')) history.previous=true;
     if (hasBlockingSubscription(subscriptions.data)) return customerId;
   }
 
@@ -133,24 +137,26 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: legacyMessage });
   }
 
-  const chapa = normalizeChapa(req.body?.chapa);
-  const priceId = req.body?.priceId;
-
-  if (!chapa) {
-    return res.status(400).json({ error: 'Chapa invalida' });
-  }
-
-  if (!priceId || !ALLOWED_PRICE_IDS.has(priceId)) {
-    console.warn('Invalid priceId received:', priceId);
-    return res.status(400).json({ error: 'PriceId invalido' });
-  }
-
+  res.setHeader('Cache-Control','no-store');
+  const { action, priceId, sessionHash } = req.body || {};
   try {
-    console.log('Checking checkout eligibility for chapa:', chapa);
-
+    if(action==='public') return res.json(promo.offer(await promo.config(stripe),true));
+    if(!/^[a-f0-9]{64}$/.test(sessionHash||'')) return res.status(401).json({error:'Actualiza la página e inicia sesión.'});
+    const {data:me,error}=await supabase.rpc('portal_private_rpc',{p_action:'session',p_token_hash:sessionHash,p_data:{}});
+    const chapa=normalizeChapa(me?.chapa);
+    if(error||!chapa) return res.status(401).json({error:'Vuelve a iniciar sesión.'});
+    if(['admin','save','report'].includes(action)){
+      const admin=await supabase.from('admin_users').select('chapa').eq('chapa',chapa).limit(1).maybeSingle();
+      if(!admin.data||admin.error)return res.status(403).json({error:'Acceso restringido.'});
+      if(action==='report')return res.json(await promo.report(stripe,req.body.cursor));
+      return res.json(action==='save'?await promo.save(stripe,req.body.config):await promo.config(stripe));
+    }
+    const quoting=action==='quote';
+    if(!quoting&&!ALLOWED_PRICE_IDS.has(priceId))return res.status(400).json({error:'Plan inválido'});
+    const blocked=(id,reason)=>quoting?res.json({blocked:true}):createPortalResponse(res,id,reason);
     const { data: premiumUser, error: premiumError } = await supabase
       .from('usuarios_premium')
-      .select('estado, periodo_fin, stripe_customer_id')
+      .select('estado, periodo_fin, stripe_customer_id, stripe_subscription_id')
       .eq('chapa', chapa)
       .limit(1)
       .maybeSingle();
@@ -177,13 +183,17 @@ module.exports = async function handler(req, res) {
       });
     }
 
+    if(!usuario)return res.status(401).json({error:'Cuenta no encontrada'});
+    if(quoting && ['active','trialing','past_due','unpaid','paused'].includes(premiumUser?.estado) &&
+       (!premiumUser.periodo_fin||new Date(premiumUser.periodo_fin)>new Date())) return res.json({blocked:true});
     const existingCustomers = await findExistingCustomers(chapa, usuario?.email);
     const customerIds = new Set(existingCustomers.map(customer => customer.id));
     if (premiumUser?.stripe_customer_id) customerIds.add(premiumUser.stripe_customer_id);
 
-    const blockingCustomerId = await findBlockingCustomer(customerIds);
+    const history={previous:!!premiumUser?.stripe_subscription_id && premiumUser.estado!=='incomplete_expired'};
+    const blockingCustomerId = await findBlockingCustomer(customerIds,history);
     if (blockingCustomerId) {
-      return createPortalResponse(res, blockingCustomerId, 'subscription_exists');
+      return blocked(blockingCustomerId, 'subscription_exists');
     }
 
     let customerId = premiumUser?.stripe_customer_id
@@ -199,7 +209,7 @@ module.exports = async function handler(req, res) {
         && (!periodoFin || periodoFin > new Date());
 
       if (premiumVigente) {
-        return createPortalResponse(res, customerId, 'database_subscription_active');
+        return blocked(customerId, 'database_subscription_active');
       }
     } else if (premiumUser && ['active', 'trialing'].includes(String(premiumUser.estado || '').toLowerCase())) {
       return res.status(409).json({
@@ -207,6 +217,14 @@ module.exports = async function handler(req, res) {
       });
     }
 
+    const config=await promo.config(stripe);
+    const quote=promo.offer(config,!history.previous);
+    if(quoting)return res.json(quote);
+    const plan=Object.keys(promo.plans).find(id=>promo.plans[id].price===priceId);
+    const amount=quote[plan];
+    if(req.body.amount!==amount)return res.status(409).json({error:'El precio ha cambiado. Actualiza la página antes de pagar.'});
+    const coupon=amount<promo.plans[plan].amount?config[plan+'Coupon']:null;
+    const metadata={chapa,plan,...(coupon?{campaign:promo.campaign,coupon}:{})};
     if (!customerId) {
       const customer = await createCustomer(chapa, usuario);
       customerId = customer.id;
@@ -220,7 +238,7 @@ module.exports = async function handler(req, res) {
     });
 
     if (hasBlockingSubscription(subscriptions.data)) {
-      return createPortalResponse(res, customerId, 'subscription_exists');
+      return blocked(customerId, 'subscription_exists');
     }
 
     // Reutilizar una sesion abierta evita que varios clics creen checkouts paralelos.
@@ -230,13 +248,14 @@ module.exports = async function handler(req, res) {
       limit: 1
     });
 
-    if (openSessions.data[0]?.url) {
-      return res.status(200).json({
-        url: openSessions.data[0].url,
-        checkoutPending: true
-      });
+    const pending=openSessions.data[0];
+    if(pending){
+      if(pending.url && pending.metadata?.plan===plan && pending.metadata?.chapa===chapa &&
+        (pending.metadata.coupon||null)===coupon && pending.amount_total===amount)
+        return res.status(200).json({url:pending.url,checkoutPending:true});
+      if(pending.client_reference_id!==chapa)return res.status(409).json({error:'Hay otro pago pendiente.'});
+      await stripe.checkout.sessions.expire(pending.id);
     }
-
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       customer: customerId,
@@ -244,9 +263,14 @@ module.exports = async function handler(req, res) {
       success_url: `${getFrontendUrl()}/?success=true&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${getFrontendUrl()}/pricing.html?canceled=true`,
       client_reference_id: chapa,
-      metadata: { chapa },
-      subscription_data: { metadata: { chapa } }
-    });
+      metadata,
+      ...(coupon?{discounts:[{coupon}]}:{}),
+      subscription_data: { metadata }
+    },{idempotencyKey:'estiba-checkout-'+customerId+'-'+(pending?.id||Math.floor(Date.now()/60000))});
+    if(session.amount_total!==amount||session.currency!=='eur'){
+      await stripe.checkout.sessions.expire(session.id);
+      return res.status(409).json({error:'Importe inesperado. Actualiza la página.'});
+    }
 
     console.log('Checkout session created:', session.id, 'for customer:', customerId);
     return res.status(200).json({
@@ -254,7 +278,7 @@ module.exports = async function handler(req, res) {
       url: session.url
     });
   } catch (error) {
-    console.error('Error creating checkout session:', error);
+    console.error('Checkout unavailable', error.type, error.code);
     return res.status(500).json({
       error: 'No se ha podido iniciar el pago. Intentalo de nuevo o contacta con soporte.'
     });

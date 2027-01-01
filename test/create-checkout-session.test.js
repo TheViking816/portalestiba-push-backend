@@ -11,6 +11,7 @@ let metadataCustomers = [];
 let emailCustomers = [];
 
 const fakeStripe = {
+  products:{retrieve:async()=>({metadata:{bienvenida2027:JSON.stringify({enabled:false})}})},
   subscriptions: {
     list: async ({ customer }) => subscriptionResultsByCustomer?.[customer] || subscriptionResult
   },
@@ -19,7 +20,7 @@ const fakeStripe = {
       list: async () => openSessionResult,
       create: async params => {
         checkoutCreateCalls += 1;
-        return { id: 'cs_test', url: 'https://checkout.stripe.test/session', ...params };
+        return { amount_total:4999,currency:'eur',id: 'cs_test', url: 'https://checkout.stripe.test/session', ...params };
       }
     }
   },
@@ -46,6 +47,7 @@ function createQuery(result) {
 }
 
 const fakeSupabase = {
+  rpc:async()=>({data:{chapa:'735'}}),
   from(table) {
     if (table === 'usuarios_premium') return createQuery(premiumResult);
     return createQuery({ data: { email: 'test@example.com', nombre: 'Test' }, error: null });
@@ -82,7 +84,7 @@ function createRequest() {
   return {
     method: 'POST',
     headers: { origin: 'https://portal-estiba-vlc.vercel.app' },
-    body: { chapa: '735', priceId: 'price_1Shc9sFaw8romGYaAdQia54L' }
+    body: { sessionHash:'a'.repeat(64),amount:4999, priceId: 'price_1Shc9sFaw8romGYaAdQia54L' }
   };
 }
 
@@ -203,3 +205,22 @@ test('reutiliza una ficha por email cuando sus suscripciones anteriores terminar
   assert.equal(res.body.url, 'https://checkout.stripe.test/session');
   assert.equal(checkoutCreateCalls, 1);
 });
+
+test('no admite una chapa sin sesión',async()=>{
+ const res=createResponse()
+ await checkoutHandler({...createRequest(),body:{chapa:'735'}},res)
+ assert.equal(res.statusCode,401)
+})
+test('primer pago, fin de campaña en Madrid y antiguos suscriptores',()=>{
+ const {offer,initial}=require('../lib/promotions')
+ const at=new Date('2027-01-31T22:59:59Z')
+ assert.equal(offer(initial,true,at).annual,3499)
+ assert.equal(offer(initial,true,at).monthly,249)
+ assert.equal(offer(initial,false,at).annual,4999)
+ assert.equal(offer(initial,true,new Date('2027-01-31T23:00:00Z')).monthly,499)
+})
+test('informe solo con altas pagadas de la campaña',async()=>{
+ const row={metadata:{campaign:'bienvenida2027',chapa:'735'},total_details:{amount_discount:250},payment_status:'paid'}
+ const result=await require('../lib/promotions').report({checkout:{sessions:{list:async()=>({data:[row,{...row,metadata:{}},{...row,payment_status:'unpaid'}]})}}})
+ assert.equal(result.rows.length,1)
+})
